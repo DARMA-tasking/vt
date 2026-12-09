@@ -29,6 +29,15 @@ set(VT_EXTERNAL_LB_SOURCE_FILES
   "${VT_LB_REPOSITORY_DIR}/src/vt-lb/algo/temperedlb/transfer_util.cc"
   "${VT_LB_REPOSITORY_DIR}/src/vt-lb/algo/temperedlb/work_model.cc"
 )
+
+# Newer LB checkouts compile the shared cluster transfer methods separately.
+set(_vt_lb_cluster_transfer_source
+  "${VT_LB_REPOSITORY_DIR}/src/vt-lb/algo/temperedlb/cluster_transfer_base.cc"
+)
+if (EXISTS "${_vt_lb_cluster_transfer_source}")
+  list(APPEND VT_EXTERNAL_LB_SOURCE_FILES "${_vt_lb_cluster_transfer_source}")
+endif()
+
 set(VT_EXTERNAL_LB_INCLUDE_DIRS
   "${VT_LB_REPOSITORY_DIR}/src"
   "${PROJECT_BIN_DIR}/external"
