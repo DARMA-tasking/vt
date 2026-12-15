@@ -162,24 +162,64 @@ set(configureOpts
     "-DCMAKE_JOB_POOL_LINK='default_pool'"
 )
 #ctest_empty_binary_directory(${CTEST_BINARY_DIRECTORY})
+
+# Submit parts to CDash, recording failed parts and the CDash build ID
+set(cdash_failed_parts "")
+set(cdash_build_id "")
+function(vt_submit)
+  set(build_id_args "")
+  if(NOT CMAKE_VERSION VERSION_LESS "3.15")
+    set(build_id_args BUILD_ID part_build_id)
+  endif()
+  ctest_submit(
+    PARTS ${ARGN} RETRY_COUNT 6 RETRY_DELAY 10
+    RETURN_VALUE submit_ret ${build_id_args}
+  )
+  if(NOT submit_ret EQUAL 0)
+    list(APPEND cdash_failed_parts ${ARGN})
+    set(cdash_failed_parts "${cdash_failed_parts}" PARENT_SCOPE)
+  endif()
+  if(part_build_id)
+    set(cdash_build_id "${part_build_id}" PARENT_SCOPE)
+  endif()
+endfunction()
+
 ctest_start(Continuous)
 ctest_update()
-ctest_submit(PARTS Start Update RETRY_COUNT 6 RETRY_DELAY 10)
+vt_submit(Start Update)
 ctest_configure(OPTIONS "${configureOpts}" RETURN_VALUE ret_conf)
-ctest_submit(PARTS Configure RETRY_COUNT 6 RETRY_DELAY 10)
+vt_submit(Configure)
 if (NOT ret_conf)
   ctest_build(RETURN_VALUE ret_build)
-  ctest_submit(PARTS Build RETRY_COUNT 6 RETRY_DELAY 10)
-# ctest_upload(FILES
-#     ${CTEST_BINARY_DIRECTORY}/mytest.log
-#     ${CTEST_BINARY_DIRECTORY}/anotherFile.txt
-# )
-# ctest_submit(PARTS Upload Submit RETRY_COUNT 6 RETRY_DELAY 10)
+  vt_submit(Build)
   if (NOT ret_build)
     ctest_test(PARALLEL_LEVEL $ENV{parallel_level})
-    ctest_submit(PARTS Test RETRY_COUNT 6 RETRY_DELAY 10)
+    vt_submit(Test)
   endif()
 endif()
 if(NOT CMAKE_VERSION VERSION_LESS "3.14")
-    ctest_submit(PARTS Done RETRY_COUNT 6 RETRY_DELAY 10)
+  vt_submit(Done)
 endif()
+
+# Write the submission outcome as a dotenv file for downstream CI jobs
+if(cdash_failed_parts)
+  set(cdash_status "failure")
+else()
+  set(cdash_status "success")
+endif()
+set(cdash_build_url "")
+if(cdash_build_id)
+  set(cdash_build_url "${CTEST_DROP_METHOD}://${CTEST_DROP_SITE}/build/${cdash_build_id}")
+endif()
+string(REPLACE ";" "," cdash_failed_parts "${cdash_failed_parts}")
+set(cdash_status_file "$ENV{VT_CDASH_STATUS_FILE}")
+if(NOT cdash_status_file)
+  set(cdash_status_file "${CTEST_BINARY_DIRECTORY}/cdash_submit_status.env")
+endif()
+file(WRITE "${cdash_status_file}"
+  "CDASH_SUBMIT_STATUS=${cdash_status}\n"
+  "CDASH_FAILED_PARTS=${cdash_failed_parts}\n"
+  "CDASH_BUILD_ID=${cdash_build_id}\n"
+  "CDASH_BUILD_URL=${cdash_build_url}\n"
+)
+message("CDash submission ${cdash_status}; status written to ${cdash_status_file}")
