@@ -41,6 +41,8 @@
 //@HEADER
 */
 
+#include "jacobi2d_boundary.h"
+
 #include <vt/transport.h>
 
 #include <cstdlib>
@@ -360,8 +362,6 @@ public:
       }
     }
 
-    totalReceive_ = 4;
-
     //
     //--- The unknowns correspond to the interior nodes
     //--- of a regular orthogonal grid on [0, 1] x [0, 1]
@@ -370,29 +370,9 @@ public:
     //--- The total number of grid points in Y-direction is
     //--- (numRowsPerObject_ * numObjsY_) + 2
     //
-    if (idx.x() == 0) {
-      for (size_t jy = 0; jy < ldy; ++jy)
-        tcur_[jy * ldy] = 0.0;
-      totalReceive_ -= 1;
-    }
-
-    if (idx.y() == 0) {
-      for (size_t jx = 0; jx < ldx; ++jx)
-        tcur_[jx] = 0.0;
-      totalReceive_ -= 1;
-    }
-
-    if (numObjsX_ == size_t(idx.x()) + 1) {
-      for (size_t jy = 0; jy < ldy; ++jy)
-        tcur_[jy * ldy + (ldx - 1)] = 0.0;
-      totalReceive_ -= 1;
-    }
-
-    if (numObjsY_ == size_t(idx.y()) + 1) {
-      for (size_t jx = 0; jx < ldx; ++jx)
-        tcur_[jx + (ldx - 1)*ldy] = 0.0;
-      totalReceive_ -= 1;
-    }
+    totalReceive_ = jacobi2d::initializeBoundary(
+      tcur_, ldx, ldy, idx.x(), idx.y(), numObjsX_, numObjsY_
+    );
 
     std::copy(tcur_.begin(), tcur_.end(), told_.begin());
 
