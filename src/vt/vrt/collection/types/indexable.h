@@ -81,6 +81,8 @@ private:
   // constructor overload has no index, it will not be set until the its set
   // through the `CollectionTypeAttorney`
   bool set_index_ = false;
+  // Local routing home, set when the element is registered.
+  NodeType collection_home_ = uninitialized_destination;
 
 public:
   /**

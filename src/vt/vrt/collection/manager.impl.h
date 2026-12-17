@@ -1210,6 +1210,7 @@ bool CollectionManager::insertCollectionElement(
   );
 
   if (!destroyed) {
+    vc->collection_home_ = home_node;
     elm_holder->insert(idx, typename Holder<IndexT>::InnerHolder{
       std::move(vc)
     });
@@ -1998,10 +1999,10 @@ void CollectionManager::destroyMatching(
   typeless_holder_.destroyCollection(untyped_proxy);
   auto elm_holder = findElmHolder<IndexT>(untyped_proxy);
   if (elm_holder) {
-    elm_holder->foreach([&](IndexT const& idx, Indexable<IndexT>*) {
-      auto const home = getMappedNode<IndexT>(untyped_proxy, idx);
+    elm_holder->foreach([&](IndexT const& idx, Indexable<IndexT>* elm) {
+      // Cleanup can run after termination, when a mapper cannot communicate.
       elm_holder->applyListeners(
-        listener::ElementEventEnum::ElementDestroyed, idx, home
+        listener::ElementEventEnum::ElementDestroyed, idx, elm->collection_home_
       );
       theLocMan()
         ->getCollectionLM<IndexT>(untyped_proxy)
