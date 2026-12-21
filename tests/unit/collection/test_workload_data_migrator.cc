@@ -42,9 +42,14 @@
 */
 
 #include <gtest/gtest.h>
+#include <nlohmann-vt/json.hpp>
+
+#include <cstdio>
+#include <fstream>
 
 #include "test_parallel_harness.h"
 #include "test_collection_common.h"
+#include "test_helpers.h"
 
 #include "vt/elm/elm_id.h"
 #include "vt/elm/elm_id_bits.h"
@@ -143,9 +148,8 @@ migrateObjects(
           lb_reassignment->depart_.size(),
           lb_reassignment->arrive_.size()
         );
-        new_model = std::make_shared<ProposedReassignment>(
-          base_load_model,
-          WorkloadDataMigrator::updateCurrentNodes(lb_reassignment)
+        new_model = WorkloadDataMigrator::makeReplayModel(
+          base_load_model, lb_reassignment
         );
       }
     };
@@ -209,8 +213,8 @@ TEST_F(TestWorkloadDataMigrator, test_normalize_call) {
     });
 
     auto reassignment = normalizer->normalizeReassignments();
-    new_model = std::make_shared<ProposedReassignment>(
-      base_load_model, WorkloadDataMigrator::updateCurrentNodes(reassignment)
+    new_model = WorkloadDataMigrator::makeReplayModel(
+      base_load_model, reassignment
     );
   });
   vt::runInEpochCollective("destroy lb", [&]{
@@ -733,9 +737,8 @@ migrateObjectsAndDoStatistics(
           lb_reassignment->depart_.size(),
           lb_reassignment->arrive_.size()
         );
-        new_model = std::make_shared<ProposedReassignment>(
-          base_load_model,
-          WorkloadDataMigrator::updateCurrentNodes(lb_reassignment)
+        new_model = WorkloadDataMigrator::makeReplayModel(
+          base_load_model, lb_reassignment
         );
         runInEpochCollective("computeAndStoreStats", [=] {
           auto stats_cb = vt::theCB()->makeBcast<
@@ -843,6 +846,147 @@ setupManyWorkloads(
   }
 
   return scrambled_lbdh;
+}
+
+struct ReplayCommStats {
+  using Statistic = vt::vrt::collection::lb::Statistic;
+  using LoadData = vt::vrt::collection::balance::LoadData;
+
+  void check(std::vector<LoadData> const& stats) {
+    using vt::vrt::collection::balance::PhaseOffset;
+    auto const here = theContext()->getNode();
+    auto const ranks = theContext()->getNumNodes();
+    auto const sender = step_ % ranks;
+    auto const receiver = (step_ + 1) % ranks;
+    EXPECT_EQ(theLBManager()->getPhaseInfo()->phase, PhaseType(step_ + 1));
+
+    // Both endpoints rotate even across an input phase without edges.
+    auto const comm = theLBManager()->getLoadModel()->getComm(
+      {PhaseOffset::NEXT_PHASE, PhaseOffset::WHOLE_PHASE}
+    );
+    auto const has_edges = (step_ + 1) % 3 != 0;
+    auto const has_pair = has_edges and (here == sender or here == receiver);
+    auto const has_fixed = has_edges and (here == 0 or here == sender);
+    EXPECT_EQ(comm.size(), size_t(has_pair) + size_t(has_fixed));
+    for (auto const& [edge, volume] : comm) {
+      EXPECT_EQ(edge.fromObj().curr_node, sender);
+      if (edge.toObj().isMigratable()) {
+        EXPECT_TRUE(has_pair);
+        EXPECT_EQ(edge.toObj().curr_node, receiver);
+        EXPECT_EQ(volume.bytes, 11.);
+        EXPECT_EQ(volume.messages, 3u);
+      } else {
+        EXPECT_TRUE(has_fixed);
+        EXPECT_EQ(edge.toObj().curr_node, 0);
+        EXPECT_EQ(volume.bytes, 7.);
+        EXPECT_EQ(volume.messages, 2u);
+      }
+    }
+
+    // The callback receives statistics for the placement *after* rotation.
+    // The second edge becomes local whenever the sender returns to rank 0.
+    std::unordered_map<Statistic, double> sums;
+    for (auto const& stat : stats) {
+      sums[stat.stat_] = stat.sum();
+      if (stat.stat_ == Statistic::Object_comm) {
+        EXPECT_EQ(stat.N_, has_edges ? 2 : 0);
+        EXPECT_EQ(stat.min(), has_edges ? 7. : 0.);
+        EXPECT_EQ(stat.avg(), has_edges ? 9. : 0.);
+      }
+    }
+    EXPECT_EQ(sums.at(Statistic::Rank_load_modeled), 6.);
+    EXPECT_EQ(sums.at(Statistic::Object_comm), has_edges ? 18. : 0.);
+    auto const off_node_bytes = receiver == 0 ? 11. : 18.;
+    EXPECT_EQ(sums.at(Statistic::Rank_comm), has_edges ? off_node_bytes : 0.);
+    ++step_;
+  }
+
+  int step_ = 0;
+};
+
+TEST_F(TestWorkloadDataMigrator, test_replay_communication) {
+  SET_MIN_NUM_NODES_CONSTRAINT(2);
+  theConfig()->vt_lb = true;
+  theConfig()->vt_lb_name = "RotateLB";
+  theConfig()->vt_lb_interval = 1;
+
+  auto const here = theContext()->getNode();
+  auto workloads = std::make_shared<LBDataHolder>();
+  auto& loads = workloads->node_data_[0];
+  // Both objects start away from home. As in the JSON reader, both edge
+  // endpoints initially carry the rank of the file that contains the edge.
+  auto sender = elm::ElmIDBits::createCollectionImpl(true, 1, 1, here);
+  auto receiver = elm::ElmIDBits::createCollectionImpl(true, 2, 0, here);
+  auto fixed = elm::ElmIDBits::createCollectionImpl(false, 3, 0, here);
+  if (here == 0) {
+    loads[sender].whole_phase_load = 1.;
+    loads[fixed].whole_phase_load = 2.;
+    elm::CommKey edge{elm::CommKey::SendRecvTag{}, sender, fixed, false};
+    workloads->node_comm_[1][edge] = {7., 2};
+  } else if (here == 1) {
+    loads[receiver].whole_phase_load = 3.;
+    elm::CommKey edge{elm::CommKey::SendRecvTag{}, sender, receiver, false};
+    workloads->node_comm_[1][edge] = {11., 3};
+  }
+  // Replay receiver-only recording, recording at both ends, then no edges.
+  workloads->node_data_[1] = loads;
+  workloads->node_data_[2] = loads;
+  workloads->node_comm_[2] = workloads->node_comm_[1];
+  if (here == 0) {
+    elm::CommKey edge{elm::CommKey::SendRecvTag{}, sender, receiver, false};
+    workloads->node_comm_[2][edge] = {11., 3};
+  }
+
+  auto proxy = theObjGroup()->makeCollective<ReplayCommStats>(
+    "ReplayCommStats"
+  );
+  auto cb = theCB()->makeBcast<&ReplayCommStats::check>(proxy);
+  auto const phases = theContext()->getNumNodes() + 2;
+  auto const previous = theLBManager()->getLoadModel();
+  previous->updateLoads(17);
+  auto const completed = previous->getNumCompletedPhases();
+  vt::vrt::collection::balance::replay::replayWorkloads(
+    1, phases, 3, workloads, cb
+  );
+  EXPECT_EQ(proxy.get()->step_, phases);
+  EXPECT_EQ(theLBManager()->getLoadModel(), previous);
+  EXPECT_EQ(previous->getNumCompletedPhases(), completed);
+  proxy.destroyCollective();
+}
+
+TEST_F(TestWorkloadDataMigrator, test_replay_statistics_frequency) {
+  // Balance on phases 3 and 5, but write only phases 3 and 6.
+  theConfig()->vt_lb = true;
+  theConfig()->vt_lb_name = "RotateLB";
+  theConfig()->vt_lb_interval = 2;
+  theConfig()->vt_lb_run_lb_first_phase = false;
+  theConfig()->vt_lb_statistics = true;
+  theConfig()->vt_lb_statistics_freq = 3;
+  theConfig()->vt_lb_statistics_compress = false;
+  theConfig()->vt_lb_statistics_file = getUniqueFilenameWithRanks(".json");
+
+  auto cb = theCB()->makeBcast<
+    &vt::vrt::collection::balance::LBManager::replayStatsHandler
+  >(theLBManager()->getProxy());
+  vt::vrt::collection::balance::replay::replayWorkloads(
+    3, 4, 1, setupWorkloads(0, 2), cb
+  );
+  theLBManager()->finalize();
+
+  if (theContext()->getNode() == 0) {
+    auto const file = theConfig()->getLBStatisticsFile();
+    auto const output = nlohmann::json::parse(std::ifstream{file});
+    std::remove(file.c_str());
+    auto const& phases = output.at("phases");
+    ASSERT_EQ(phases.size(), 2u);
+    EXPECT_EQ(phases[0].at("id"), 3);
+    EXPECT_TRUE(phases[0].contains("post-LB"));
+    EXPECT_TRUE(phases[0].contains("migration count"));
+    EXPECT_EQ(phases[1].at("id"), 6);
+    EXPECT_TRUE(phases[1].contains("pre-LB"));
+    EXPECT_FALSE(phases[1].contains("post-LB"));
+    EXPECT_FALSE(phases[1].contains("migration count"));
+  }
 }
 
 struct TestWorkloadReplay : TestParallelHarness {

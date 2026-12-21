@@ -223,6 +223,7 @@ void ZoltanLB::makeGraphSymmetric() {
   // Go through the comm graph and extract out paired SendRecv edges that are
   // not self-send and have a non-local edge
   std::unordered_map<NodeType, ElementCommType> shared_edges;
+  auto const need_edges = load_model_->getSymmetricComm() == nullptr;
 
   for (auto&& elm : *comm_data) {
     if (
@@ -246,9 +247,9 @@ void ZoltanLB::makeGraphSymmetric() {
         from, to
       );
 
-      if (from_node != this_node) {
+      if (need_edges and from_node != this_node) {
         shared_edges[from_node][elm.first] = elm.second;
-      } else if (to_node != this_node) {
+      } else if (need_edges and to_node != this_node) {
         shared_edges[to_node][elm.first] = elm.second;
       }
 

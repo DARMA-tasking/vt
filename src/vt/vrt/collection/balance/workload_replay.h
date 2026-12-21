@@ -65,6 +65,7 @@ namespace balance { namespace replay {
  *
  * \param[in] initial_phase the first phase to replay
  * \param[in] phases_to_run how many phases to replay
+ * \param[in] phase_mod wrap input phase numbers at this value, or 0 to disable
  *
  * The json files specified by the command-line arguments --vt_lb_data_file_in
  * and --vt_lb_data_dir_in will be imported and the LB data contained within
@@ -83,6 +84,7 @@ void replayWorkloads(
  *
  * \param[in] initial_phase the first phase to replay
  * \param[in] phases_to_run how many phases to replay
+ * \param[in] phase_mod wrap input phase numbers at this value, or 0 to disable
  * \param[in] workloads the workload data to simulate
  * \param[in] stats_cb callback for post-lb statistics
  *
@@ -141,6 +143,15 @@ struct WorkloadDataMigrator : lb::BaseLB {
   using BaseLB::normalizeReassignments;
 
   /**
+   * \brief Collectively place loads and incident communication on the ranks
+   * selected by the reassignment, resolving both endpoints of each edge.
+   */
+  static std::shared_ptr<ProposedReassignment> makeReplayModel(
+    std::shared_ptr<LoadModel> base,
+    std::shared_ptr<const Reassignment> reassignment
+  );
+
+  /**
    * \brief Update the current locations of objects so that ProposedReassignment
    * load models can be composed
    *
@@ -165,7 +176,7 @@ struct WorkloadDataMigrator : lb::BaseLB {
   static std::shared_ptr<ProposedReassignment>
   relocateWorkloadsForReplay(
     std::shared_ptr<LoadModel> model_base,
-    std::set<ObjIDType> migratable_objects_here
+    std::set<ObjIDType> const& migratable_objects_here
   );
 
   /**
@@ -179,7 +190,7 @@ struct WorkloadDataMigrator : lb::BaseLB {
   static std::shared_ptr<ProposedReassignment>
   relocateMisplacedWorkloadsHome(
     std::shared_ptr<LoadModel> model_base,
-    std::set<ObjIDType> migratable_objects_here
+    std::set<ObjIDType> const& migratable_objects_here
   );
 
   /**
@@ -193,7 +204,7 @@ struct WorkloadDataMigrator : lb::BaseLB {
   static std::shared_ptr<ProposedReassignment>
   relocateMisplacedWorkloadsHere(
     std::shared_ptr<LoadModel> model_base,
-    std::set<ObjIDType> migratable_objects_here
+    std::set<ObjIDType> const& migratable_objects_here
   );
 
 private:
@@ -208,7 +219,7 @@ private:
   std::shared_ptr<ProposedReassignment>
   createModelToMoveWorkloadsHome(
     std::shared_ptr<LoadModel> model_base,
-    std::set<ObjIDType> migratable_objects_here
+    std::set<ObjIDType> const& migratable_objects_here
   );
 
   /**
@@ -222,7 +233,7 @@ private:
   std::shared_ptr<ProposedReassignment>
   createModelToMoveWorkloadsHere(
     std::shared_ptr<LoadModel> model_base,
-    std::set<ObjIDType> migratable_objects_here
+    std::set<ObjIDType> const& migratable_objects_here
   );
 };
 

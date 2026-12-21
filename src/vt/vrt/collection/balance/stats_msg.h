@@ -73,6 +73,13 @@ struct LoadData {
   }
 
   friend LoadData operator+(LoadData a1, LoadData const& a2) {
+    if (a1.N_ == 0) {
+      return a2;
+    }
+    if (a2.N_ == 0) {
+      return a1;
+    }
+
     vt_debug_print(
       verbose, lb,
       "operator+: a1.N_={}, a2.N_={}\n", a1.N_, a2.N_

@@ -93,6 +93,22 @@ int ProposedReassignment::getNumObjects() const
   return base - departing + arriving;
 }
 
+CommMapType const* ProposedReassignment::getSymmetricComm() const {
+  if (reassignment_->comm_) {
+    return &*reassignment_->comm_;
+  }
+  return ComposedModel::getSymmetricComm();
+}
+
+CommMapType ProposedReassignment::getComm(PhaseOffset when) const {
+  if (when.phases == -1 or when.phases == PhaseOffset::NEXT_PHASE) {
+    if (auto comm = getSymmetricComm()) {
+      return *comm;
+    }
+  }
+  return ComposedModel::getComm(when);
+}
+
 LoadType
 ProposedReassignment::getModeledLoad(ElementIDStruct object, PhaseOffset when) const {
   auto a = reassignment_->arrive_.find(object);

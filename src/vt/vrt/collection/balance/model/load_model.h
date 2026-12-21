@@ -227,6 +227,13 @@ struct LoadModel
   }
 
   /**
+   * \brief The current graph if the model supplies edges on both endpoints.
+   *
+   * A null pointer means the LB should use the runtime's recorded edges.
+   */
+  virtual CommMapType const* getSymmetricComm() const { return nullptr; }
+
+  /**
    * \brief Provide an estimate of the given object's load during a specified interval
    *
    * \param[in] object The object whose load is desired

@@ -52,6 +52,7 @@
 
 #include <nlohmann-vt/json_fwd.hpp>
 
+#include <optional>
 #include <vector>
 #include <unordered_map>
 #include <tuple>
@@ -136,6 +137,9 @@ struct Reassignment {
   std::unordered_map<
     ElementIDStruct, std::tuple<LoadSummary, LoadSummary, ElmUserDataType>
   > arrive_;
+  // Replay supplies the communication graph for the proposed placement.
+  // An empty graph is distinct from a reassignment without communication.
+  std::optional<CommMapType> comm_;
 };
 
 struct ReassignmentMsg : vt::Message {

@@ -234,7 +234,8 @@ LBManager::runLB(PhaseType phase, vt::Callback<ReassignmentMsg> cb) {
 
   auto base_proxy = lb_instances_["chosen"];
   lb::BaseLB* strat = base_proxy.get();
-  if (strat->isCommAware()) {
+  auto const* comm = model_->getSymmetricComm();
+  if (strat->isCommAware() and comm == nullptr) {
     runInEpochCollective(
       "LBManager::runLB -> makeGraphSymmetric",
       [phase, base_proxy] { makeGraphSymmetric(phase, base_proxy); }
@@ -250,13 +251,10 @@ LBManager::runLB(PhaseType phase, vt::Callback<ReassignmentMsg> cb) {
   if (theContext()->getNode() == 0) {
     stagePreLBStatistics(stats);
   }
-  elm::CommMapType empty_comm;
-  elm::CommMapType const* comm = &empty_comm;
-
-  auto const& node_comm = theNodeLBData()->getNodeComm();
-  if (auto iter = node_comm->find(phase); iter != node_comm->end()) {
-    comm = &iter->second;
+  if (comm == nullptr) {
+    comm = theNodeLBData()->getNodeComm(phase);
   }
+  elm::CommMapType const empty_comm;
 
   balance::DataMapType empty_data_map;
   balance::DataMapType const* data_map = &empty_data_map;
@@ -269,8 +267,8 @@ LBManager::runLB(PhaseType phase, vt::Callback<ReassignmentMsg> cb) {
 
   auto const start_time = timing::getCurrentTime();
   auto reassignment = strat->startLB(
-    phase, base_proxy, model_.get(), stats, *comm, total_load_from_model,
-    *data_map
+    phase, base_proxy, model_.get(), stats, comm ? *comm : empty_comm,
+    total_load_from_model, *data_map
   );
   if (theContext()->getNode() == 0) {
     auto const lb_time = timing::getCurrentTime() - start_time;
@@ -620,6 +618,16 @@ void LBManager::statsHandler(std::vector<balance::LoadData> const& in_stat_vec) 
   }
 }
 
+void LBManager::replayStatsHandler(
+  std::vector<balance::LoadData> const& in_stat_vec
+) {
+  statsHandler(in_stat_vec);
+  if (theContext()->getNode() == 0) {
+    stagePostLBStatistics(stats, last_phase_info_->migration_count);
+    commitPhaseStatistics(last_phase_info_->phase);
+  }
+}
+
 void LBManager::stagePreLBStatistics(const StatisticMapType &statistics) {
   // Statistics output when LB is enabled and appropriate flag is enabled
   if (theContext()->getNode() != 0 or !theConfig()->vt_lb_statistics) {
@@ -644,11 +652,18 @@ void LBManager::stagePreLBStatistics(const StatisticMapType &statistics) {
   writer->stageObject(j);
 }
 
+static bool shouldWritePhaseStatistics(PhaseType phase) {
+  auto const freq = theConfig()->vt_lb_statistics_freq;
+  return theContext()->getNode() == 0 and theConfig()->vt_lb_statistics and
+    freq > 0 and phase % freq == 0;
+}
+
 void LBManager::stagePostLBStatistics(
   const StatisticMapType &statistics, int32_t migration_count
 ) {
-  // Statistics output when LB is enabled and appropriate flag is enabled
-  if (theContext()->getNode() != 0 or !theConfig()->vt_lb_statistics) {
+  // The writer merges staged fields until a phase is committed. A later
+  // NoLB phase has no post-LB fields to overwrite those of a skipped phase.
+  if (not shouldWritePhaseStatistics(last_phase_info_->phase)) {
     return;
   }
 
@@ -666,11 +681,7 @@ void LBManager::stagePostLBStatistics(
 }
 
 void LBManager::commitPhaseStatistics(PhaseType phase) {
-  // Statistics output when LB is enabled, appropriate flag is enabled,
-  // and the user-defined frequency is respected
-  if (theContext()->getNode() != 0 \
-      or !theConfig()->vt_lb_statistics \
-      or phase % theConfig()->vt_lb_statistics_freq != 0) {
+  if (not shouldWritePhaseStatistics(phase)) {
     return;
   }
 
@@ -754,13 +765,6 @@ void LBManager::computeStatistics(
     }
   }
 
-  elm::CommMapType empty_comm;
-  elm::CommMapType const* comm_data = &empty_comm;
-  auto iter = theNodeLBData()->getNodeComm()->find(phase);
-  if (iter != theNodeLBData()->getNodeComm()->end()) {
-    comm_data = &iter->second;
-  }
-
   std::vector<LoadData> lstats;
   lstats.emplace_back(
     LoadData{lb::Statistic::Rank_load_modeled, total_load_from_model}
@@ -801,7 +805,19 @@ void LBManager::computeStatistics(
 
   double comm_load = 0.0;
   std::vector<balance::LoadData> obj_comm;
-  for (auto&& elm : *comm_data) {
+  auto const* symmetric = model->getSymmetricComm();
+  auto const* comm = symmetric ?
+    symmetric : theNodeLBData()->getNodeComm(phase);
+  elm::CommMapType const empty_comm;
+  auto const this_node = theContext()->getNode();
+  for (auto const& elm : comm ? *comm : empty_comm) {
+    // Both endpoints need the edge for balancing. Count its volume only once.
+    if (
+      symmetric and elm.first.cat_ == elm::CommCategory::SendRecv and
+      elm.first.fromObj().curr_node != this_node
+    ) {
+      continue;
+    }
     // Only count object-to-object direct edges in the Object_comm statistics
     if (elm.first.cat_ == elm::CommCategory::SendRecv and not elm.first.selfEdge()) {
       obj_comm.emplace_back(LoadData{lb::Statistic::Object_comm, elm.second.bytes});
@@ -818,9 +834,15 @@ void LBManager::computeStatistics(
   }
 
   lstats.emplace_back(LoadData{lb::Statistic::Rank_comm, comm_load});
-  lstats.emplace_back(reduceVec(
-    lb::Statistic::Object_comm, std::move(obj_comm)
-  ));
+  if (symmetric and obj_comm.empty()) {
+    // A rank with only incoming edges contributes no samples. A zero-byte
+    // sample would change the global edge count, minimum and mean.
+    lstats.emplace_back().stat_ = lb::Statistic::Object_comm;
+  } else {
+    lstats.emplace_back(reduceVec(
+      lb::Statistic::Object_comm, std::move(obj_comm)
+    ));
+  }
 
   proxy_.reduce<collective::PlusOp>(cb, std::move(lstats));
 }
