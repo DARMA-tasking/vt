@@ -1,0 +1,14 @@
+{
+  "data_file": "toy_mem.%p.json",
+  "ranks": 4,
+  "phase": 0,
+  "repeats": 10,
+  "memory_threshold": 8000000000.0,
+  "weights": {
+    "alpha": 1.0,
+    "beta": 0.0,
+    "gamma": 0.0,
+    "delta": 6.25e-09
+  },
+  "lb_args": "iters=10 trials=3 ordering=ElmID deterministic=true converge_tolerance=0.001"
+}
