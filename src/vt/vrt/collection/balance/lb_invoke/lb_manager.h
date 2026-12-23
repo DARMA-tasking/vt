@@ -277,6 +277,9 @@ public:
 
   void statsHandler(std::vector<balance::LoadData> const& in_stat_vec);
 
+  /// Record post-LB statistics when replay replaces defaultPostLBWork.
+  void replayStatsHandler(std::vector<balance::LoadData> const& in_stat_vec);
+
   lb::PhaseInfo *getPhaseInfo() { return last_phase_info_.get(); }
 
   void setComputingBeforeLBStats(bool before_lb) { before_lb_stats_ = before_lb; }

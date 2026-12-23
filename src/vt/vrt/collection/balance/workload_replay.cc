@@ -45,15 +45,193 @@
 #include "vt/vrt/collection/balance/workload_replay.h"
 #include "vt/vrt/collection/balance/lb_data_holder.h"
 #include "vt/vrt/collection/balance/lb_invoke/lb_manager.h"
+#include "vt/vrt/collection/balance/model/naive_persistence.h"
+#include "vt/vrt/collection/balance/model/raw_data.h"
 #include "vt/phase/phase_manager.h"
 #include "vt/utils/json/json_reader.h"
 
 #include <nlohmann-vt/json.hpp>
 
 #include <set>
+#include <unordered_set>
 
 namespace vt { namespace vrt { namespace collection {
 namespace balance { namespace replay {
+
+namespace {
+
+// Replay selects the input data and phase before relocating the workloads.
+// Keep that snapshot when LBManager installs the model and starts the LB.
+// The simulated phase may differ from the input phase under phase_mod.
+struct ReplayPhase : ComposedModel {
+  using ComposedModel::ComposedModel;
+
+  void setLoads(
+    std::unordered_map<PhaseType, LoadMapType> const*,
+    std::unordered_map<PhaseType, CommMapType> const*,
+    std::unordered_map<PhaseType, DataMapType> const*
+  ) override { }
+
+  void updateLoads(PhaseType) override { }
+};
+
+// An input file can contain either end of a directed edge. Neither the file
+// rank nor the object's home necessarily describes the replayed placement.
+// Use the home ranks as a distributed directory for the endpoints we need.
+struct ReplayComm {
+  using ObjectSet = std::unordered_set<ElementIDStruct>;
+  using Locations = std::unordered_map<ElementIDStruct, NodeType>;
+
+  void setHasComm(bool has_comm) {
+    has_comm_ = has_comm;
+  }
+
+  void recordLocations(Locations const& locations) {
+    locations_.insert(locations.begin(), locations.end());
+  }
+
+  void resolveEndpoints(NodeType requester, ObjectSet const& objects) {
+    Locations reply;
+    for (auto const& obj : objects) {
+      if (auto it = locations_.find(obj); it != locations_.end()) {
+        reply.insert(*it);
+      }
+    }
+    if (not reply.empty()) {
+      proxy_[requester].send<&ReplayComm::recordLocations>(reply);
+    }
+  }
+
+  void receiveEdges(CommMapType const& edges) {
+    // Both endpoints may have recorded the same directed edge.
+    comm_.insert(edges.begin(), edges.end());
+  }
+
+  void updateEndpoint(ElementIDStruct& obj) const {
+    if (obj.id != no_element_id) {
+      auto const it = locations_.find(obj);
+      obj.curr_node = it == locations_.end() ? obj.getHomeNode() : it->second;
+    }
+  }
+
+  void redistribute(
+    LoadModel& placement, CommMapType const& recorded, bool symmetric
+  ) {
+    // Skip the directory exchange for load-only inputs. A local check would
+    // miss ranks that have no recorded edges but will receive some.
+    runInEpochCollective("ReplayComm -> check for edges", [&] {
+      proxy_.allreduce<&ReplayComm::setHasComm, collective::OrOp>(
+        not recorded.empty()
+      );
+    });
+    if (not has_comm_) {
+      return;
+    }
+
+    auto const here = theContext()->getNode();
+    // Redistribute a symmetric edge only from its old sender. A raw input
+    // file, on the other hand, may be the only copy of an incoming edge.
+    auto const is_replica = [=](elm::CommKey const& edge) {
+      return symmetric and edge.commCategory() == elm::CommCategory::SendRecv
+        and edge.fromObj().curr_node != here;
+    };
+    runInEpochCollective("ReplayComm -> register locations", [&] {
+      std::unordered_map<NodeType, Locations> updates;
+      for (auto obj : placement) {
+        if (obj.getHomeNode() != here) {
+          updates[obj.getHomeNode()].emplace(obj, here);
+        }
+      }
+      for (auto const& [home, locations] : updates) {
+        proxy_[home].send<&ReplayComm::recordLocations>(locations);
+      }
+    });
+
+    runInEpochCollective("ReplayComm -> resolve endpoints", [&] {
+      std::unordered_map<NodeType, ObjectSet> requests;
+      for (auto const& edge : recorded) {
+        if (is_replica(edge.first)) {
+          continue;
+        }
+        for (auto obj : {edge.first.fromObj(), edge.first.toObj()}) {
+          if (obj.id != no_element_id and obj.getHomeNode() != here) {
+            requests[obj.getHomeNode()].insert(obj);
+          }
+        }
+      }
+      for (auto const& [home, objects] : requests) {
+        proxy_[home].send<&ReplayComm::resolveEndpoints>(here, objects);
+      }
+    });
+
+    runInEpochCollective("ReplayComm -> redistribute edges", [&] {
+      std::unordered_map<NodeType, CommMapType> outgoing;
+      for (auto const& [key, volume] : recorded) {
+        if (is_replica(key)) {
+          continue;
+        }
+        auto edge = key;
+        updateEndpoint(edge.from_);
+        updateEndpoint(edge.to_);
+
+        // Keep shared data on its recording rank. Only direct object edges
+        // need a second copy, and only when the endpoints are on two ranks.
+        auto owner = here;
+        if (edge.to_.id != no_element_id) {
+          owner = edge.to_.curr_node;
+        } else if (edge.from_.id != no_element_id) {
+          owner = edge.from_.curr_node;
+        }
+        outgoing[owner].emplace(edge, volume);
+        if (
+          edge.commCategory() == elm::CommCategory::SendRecv and edge.offNode()
+        ) {
+          outgoing[edge.from_.curr_node].emplace(edge, volume);
+        }
+      }
+      for (auto const& [node, edges] : outgoing) {
+        if (node == here) {
+          receiveEdges(edges);
+        } else {
+          proxy_[node].send<&ReplayComm::receiveEdges>(edges);
+        }
+      }
+    });
+  }
+
+  objgroup::proxy::Proxy<ReplayComm> proxy_;
+  bool has_comm_ = false;
+  Locations locations_;
+  CommMapType comm_;
+};
+
+} // end anonymous namespace
+
+/*static*/ std::shared_ptr<ProposedReassignment>
+WorkloadDataMigrator::makeReplayModel(
+  std::shared_ptr<LoadModel> base,
+  std::shared_ptr<const Reassignment> reassignment
+) {
+  auto updated = updateCurrentNodes(reassignment);
+  auto model = std::make_shared<ProposedReassignment>(base, updated);
+  auto const* symmetric = base->getSymmetricComm();
+  if (symmetric and reassignment->global_migration_count == 0) {
+    return model;
+  }
+
+  auto proxy = theObjGroup()->makeCollective<ReplayComm>("ReplayComm");
+  auto graph = proxy.get();
+  graph->proxy_ = proxy;
+  if (symmetric) {
+    graph->redistribute(*model, *symmetric, true);
+  } else {
+    auto const recorded = base->getComm({-1, PhaseOffset::WHOLE_PHASE});
+    graph->redistribute(*model, recorded, false);
+  }
+  updated->comm_ = std::move(graph->comm_);
+  proxy.destroyCollective();
+  return model;
+}
 
 void replayWorkloads(
   PhaseType initial_phase, PhaseType phases_to_run, PhaseType phase_mod
@@ -62,9 +240,9 @@ void replayWorkloads(
   auto const filename = theConfig()->getLBDataFileIn();
   auto workloads = readInWorkloads(filename);
 
-  // use the default stats handler
+  // Replay takes over post-LB work, including writing the phase statistics.
   auto stats_cb = vt::theCB()->makeBcast<
-    &LBManager::statsHandler
+    &LBManager::replayStatsHandler
   >(theLBManager()->getProxy());
 
   replayWorkloads(initial_phase, phases_to_run, phase_mod, workloads, stats_cb);
@@ -79,39 +257,22 @@ void replayWorkloads(
 
   auto const this_rank = theContext()->getNode();
 
-  // remember vt's base load model
-  auto base_load_model = theLBManager()->getBaseLoadModel();
-  // force it to use our given workloads, not anything it may have collected
-  base_load_model->setLoads(
-    &(workloads->node_data_), &(workloads->node_comm_),
-    &(workloads->user_defined_lb_info_)
+  auto const previous_model = theLBManager()->getLoadModel();
+  // Replay advances its own phase cursor. The runtime's base model may also
+  // be shared by the previously installed model.
+  auto base_load_model = std::make_shared<NaivePersistence>(
+    std::make_shared<RawData>()
   );
-  // point the load model at the workloads for the relevant phase
-  runInEpochCollective("WorkloadReplayDriver -> updateLoads", [=] {
-    base_load_model->updateLoads(initial_phase);
-  });
-
-  // allow remembering what objects are here after the load balancer migrates
+  base_load_model->setLoads(
+    &workloads->node_data_, &workloads->node_comm_,
+    &workloads->user_defined_lb_info_
+  );
   std::set<ObjIDType> migratable_objects_here;
-  for (auto workload_id : *base_load_model) {
-    if (workload_id.isMigratable()) {
-      migratable_objects_here.insert(workload_id);
-    }
-  }
 
   // simulate the given number of phases
   auto stop_phase = initial_phase + phases_to_run;
   for (PhaseType phase = initial_phase; phase < stop_phase; phase++) {
     PhaseType input_phase = phase_mod == 0 ? phase : phase % phase_mod;
-
-    // reapply the base load model if in case we overwrote it on a previous iter
-    theLBManager()->setLoadModel(base_load_model);
-
-    // force it to use our given workloads, not anything it may have collected
-    base_load_model->setLoads(
-      &(workloads->node_data_), &(workloads->node_comm_),
-      &(workloads->user_defined_lb_info_)
-    );
 
     // point the load model at the workloads for the relevant phase
     runInEpochCollective("WorkloadReplayDriver -> updateLoads", [=] {
@@ -135,12 +296,21 @@ void replayWorkloads(
       );
     }
 
-    auto pre_lb_load_model = base_load_model;
-
-    // if this isn't the initial phase, then the workload may exist on a rank
-    // other than where the objects are currently meant to exist; we will
-    // use a Reassignment object to get those workloads where they need to be
-    if (phase > initial_phase) {
+    std::shared_ptr<ProposedReassignment> pre_lb_load_model;
+    if (phase == initial_phase) {
+      for (auto obj : *base_load_model) {
+        if (obj.isMigratable()) {
+          migratable_objects_here.insert(obj);
+        }
+      }
+      // Even before the first migration, JSON endpoints carry the file rank.
+      auto initial = std::make_shared<Reassignment>();
+      initial->node_ = this_rank;
+      initial->global_migration_count = 0;
+      pre_lb_load_model = WorkloadDataMigrator::makeReplayModel(
+        base_load_model, initial
+      );
+    } else {
       if (this_rank == 0) {
         vt_print(
           replay, "Migrating object workloads to phase {} ranks...\n", phase
@@ -151,16 +321,11 @@ void replayWorkloads(
       pre_lb_load_model = WorkloadDataMigrator::relocateWorkloadsForReplay(
         base_load_model, migratable_objects_here
       );
-
-      // update the load model that will be used by the real load balancer
-      theLBManager()->setLoadModel(pre_lb_load_model);
-
-      // force it to use our given workloads, not anything it may have collected
-      pre_lb_load_model->setLoads(
-        &(workloads->node_data_), &(workloads->node_comm_),
-        &(workloads->user_defined_lb_info_)
-      );
     }
+
+    theLBManager()->setLoadModel(
+      std::make_shared<ReplayPhase>(pre_lb_load_model)
+    );
 
     if (this_rank == 0) {
       vt_print(replay, "Simulating phase {} using inputs from phase {}...\n", phase, input_phase);
@@ -192,29 +357,25 @@ void replayWorkloads(
       // run the load balancer but don't let it automatically migrate;
       // instead, remember where the LB wanted to migrate objects
 
-      std::shared_ptr<ProposedReassignment> proposed_model = nullptr;
       auto postLBWork = [&](ReassignmentMsg *msg) {
         auto lb_reassignment = msg->reassignment;
-        if (lb_reassignment) {
-          proposed_model = std::make_shared<ProposedReassignment>(
-            pre_lb_load_model,
-            WorkloadDataMigrator::updateCurrentNodes(lb_reassignment)
-          );
-          migratable_objects_here.clear();
-          for (auto it = proposed_model->begin(); it.isValid(); ++it) {
-            if ((*it).isMigratable()) {
-              migratable_objects_here.insert(*it);
-              vt_debug_print(
-                 normal, replay,
-                "element {} is here on phase {} after LB\n", *it, phase
-              );
-            }
+        auto proposed_model = WorkloadDataMigrator::makeReplayModel(
+          pre_lb_load_model, lb_reassignment
+        );
+        migratable_objects_here.clear();
+        for (auto obj : *proposed_model) {
+          if (obj.isMigratable()) {
+            migratable_objects_here.insert(obj);
+            vt_debug_print(
+              normal, replay,
+              "element {} is here on phase {} after LB\n", obj, phase
+            );
           }
-          auto last_phase_info = theLBManager()->getPhaseInfo();
-          last_phase_info->migration_count = lb_reassignment->global_migration_count;
-          last_phase_info->ran_lb = true;
-          last_phase_info->phase = phase;
         }
+        auto last_phase_info = theLBManager()->getPhaseInfo();
+        last_phase_info->migration_count =
+          lb_reassignment->global_migration_count;
+        last_phase_info->ran_lb = true;
         vt_debug_print(
           terse, replay,
           "Number of objects after LB: {}\n", migratable_objects_here.size()
@@ -230,15 +391,15 @@ void replayWorkloads(
         vt::pipe::LifetimeEnum::Once, postLBWork
       );
       auto lb = theLBManager()->decideLBToRun(phase, true);
-      theLBManager()->startLB(input_phase, lb, cb);
+      theLBManager()->startLB(phase, lb, cb);
     });
     runInEpochCollective("WorkloadReplayDriver -> destroyLB", [&] {
       theLBManager()->destroyLB();
     });
-    auto last_phase_info = theLBManager()->getPhaseInfo();
-    last_phase_info->phase = phase;
-    thePhase()->printSummary(last_phase_info);
+    thePhase()->printSummary(theLBManager()->getPhaseInfo());
   }
+
+  theLBManager()->setLoadModel(previous_model);
 }
 
 std::shared_ptr<LBDataHolder>
@@ -306,6 +467,7 @@ WorkloadDataMigrator::updateCurrentNodes(
   modified_reassignment->node_ = lb_reassignment->node_;
   modified_reassignment->global_migration_count =
     lb_reassignment->global_migration_count;
+  modified_reassignment->comm_ = lb_reassignment->comm_;
   for (auto &dep : lb_reassignment->depart_) {
     ObjIDType id = dep.first;
     NodeType dest = dep.second;
@@ -325,7 +487,7 @@ WorkloadDataMigrator::updateCurrentNodes(
 std::shared_ptr<ProposedReassignment>
 WorkloadDataMigrator::relocateWorkloadsForReplay(
   std::shared_ptr<LoadModel> model_base,
-  std::set<ObjIDType> migratable_objects_here
+  std::set<ObjIDType> const& migratable_objects_here
 ) {
   // Object workloads may exist on arbitrary ranks instead of being colocated
   // with the objects themselves. Relocate the workloads to where the objects
@@ -346,7 +508,7 @@ WorkloadDataMigrator::relocateWorkloadsForReplay(
 std::shared_ptr<ProposedReassignment>
 WorkloadDataMigrator::relocateMisplacedWorkloadsHome(
   std::shared_ptr<LoadModel> model_base,
-  std::set<ObjIDType> migratable_objects_here
+  std::set<ObjIDType> const& migratable_objects_here
 ) {
   std::shared_ptr<ProposedReassignment> move_home_model = nullptr;
 
@@ -366,7 +528,7 @@ WorkloadDataMigrator::relocateMisplacedWorkloadsHome(
 std::shared_ptr<ProposedReassignment>
 WorkloadDataMigrator::relocateMisplacedWorkloadsHere(
   std::shared_ptr<LoadModel> model_base,
-  std::set<ObjIDType> migratable_objects_here
+  std::set<ObjIDType> const& migratable_objects_here
 ) {
   std::shared_ptr<ProposedReassignment> move_here_model = nullptr;
 
@@ -385,7 +547,7 @@ WorkloadDataMigrator::relocateMisplacedWorkloadsHere(
 std::shared_ptr<ProposedReassignment>
 WorkloadDataMigrator::createModelToMoveWorkloadsHome(
   std::shared_ptr<LoadModel> model_base,
-  std::set<ObjIDType> migratable_objects_here
+  std::set<ObjIDType> const& migratable_objects_here
 ) {
   auto const this_rank = vt::theContext()->getNode();
   vt_debug_print(
@@ -414,14 +576,13 @@ WorkloadDataMigrator::createModelToMoveWorkloadsHome(
   });
 
   auto tmp_assignment = normalizeReassignments();
-  auto home_assignment = updateCurrentNodes(tmp_assignment);
-  return std::make_shared<ProposedReassignment>(model_base, home_assignment);
+  return makeReplayModel(model_base, tmp_assignment);
 }
 
 std::shared_ptr<ProposedReassignment>
 WorkloadDataMigrator::createModelToMoveWorkloadsHere(
   std::shared_ptr<LoadModel> model_base,
-  std::set<ObjIDType> migratable_objects_here
+  std::set<ObjIDType> const& migratable_objects_here
 ) {
   auto const this_rank = vt::theContext()->getNode();
   vt_debug_print(
@@ -430,39 +591,25 @@ WorkloadDataMigrator::createModelToMoveWorkloadsHere(
   );
 
   runInEpochCollective("WorkloadDataMigrator -> transferLBDataHere", [&] {
-    for (auto workload_id : migratable_objects_here) {
-      // if the object is already here, do nothing; otherwise, "transfer" it
-      // from the home rank so that we will have the needed workload data
-      bool workloads_here = false;
-      for (auto other_id : *model_base) {
-        if (workload_id == other_id) {
-          workloads_here = true;
-          break;
-        }
-      }
-      if (!workloads_here) {
-        // check that this isn't something that should already have been here
-        assert(workload_id.getHomeNode() != this_rank);
-
-        vt_debug_print(
-          verbose, replay,
-          "will transfer load of {} from home {}\n",
-          workload_id, workload_id.getHomeNode()
-        );
-        ObjIDType mod_id = workload_id;
-        // Override curr_node to force retrieval from the home rank
-        mod_id.curr_node = workload_id.getHomeNode();
-        migrateObjectTo(mod_id, this_rank);
-      }
+    // Scan the placement once, even when most workloads are already local.
+    auto missing = migratable_objects_here;
+    for (auto obj : *model_base) {
+      missing.erase(obj);
+    }
+    for (auto obj : missing) {
+      assert(obj.getHomeNode() != this_rank);
+      vt_debug_print(
+        verbose, replay,
+        "will transfer load of {} from home {}\n", obj, obj.getHomeNode()
+      );
+      // Override curr_node to force retrieval from the home rank.
+      obj.curr_node = obj.getHomeNode();
+      migrateObjectTo(obj, this_rank);
     }
   });
 
   auto tmp_assignment = normalizeReassignments();
-  // now restore the curr_node values to reflect the placement of the "real"
-  // object
-  auto here_assignment = updateCurrentNodes(tmp_assignment);
-
-  return std::make_shared<ProposedReassignment>(model_base, here_assignment);
+  return makeReplayModel(model_base, tmp_assignment);
 }
 
 }}}}} /* end namespace vt::vrt::collection::balance::replay */

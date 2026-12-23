@@ -57,6 +57,8 @@ struct ProposedReassignment : public ComposedModel {
 
   ObjectIterator begin() const override;
   int getNumObjects() const override;
+  CommMapType getComm(PhaseOffset when) const override;
+  CommMapType const* getSymmetricComm() const override;
   LoadType getModeledLoad(ElementIDStruct object, PhaseOffset when) const override;
   LoadType getRawLoad(ElementIDStruct object, PhaseOffset when) const override;
   ElmUserDataType getUserData(ElementIDStruct object, PhaseOffset when) const override;

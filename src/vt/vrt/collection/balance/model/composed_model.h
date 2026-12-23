@@ -78,6 +78,9 @@ public:
   ElmUserDataType getUserData(ElementIDStruct object, PhaseOffset when) const override;
   unsigned int getNumPastPhasesNeeded(unsigned int look_back) const override;
   CommMapType getComm(PhaseOffset offset) const override;
+  CommMapType const* getSymmetricComm() const override {
+    return base_->getSymmetricComm();
+  }
 
   ObjectIterator begin() const override;
 

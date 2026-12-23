@@ -41,6 +41,7 @@
 //@HEADER
 */
 #include <vt/transport.h>
+#include <vt/elm/elm_id_bits.h>
 #include <vt/vrt/collection/balance/read_lb.h>
 #include <vt/vrt/collection/balance/workload_replay.h>
 
@@ -103,6 +104,40 @@ TEST_F(TestTemperedLB, test_external_lb_adapter_with_shared_blocks) {
     "criterion=Grapevine delta=0.1 memory_threshold=20"
   );
   runTemperedLBTest(cfg);
+}
+
+TEST_F(TestTemperedLB, test_external_lb_adapter_with_communication) {
+  SET_NUM_NODES_CONSTRAINT(2);
+  namespace balance = vt::vrt::collection::balance;
+  balance::ReadLBConfig::clear();
+  theConfig()->vt_lb = true;
+  theConfig()->vt_lb_file_name = writeTemperedLBConfig("beta=1");
+
+  // Two equal tasks on rank 0 should split unless doing so cuts a heavy edge.
+  auto workloads = std::make_shared<balance::LBDataHolder>();
+  auto& loads = workloads->node_data_[0];
+  auto const a = elm::ElmIDBits::createCollectionImpl(true, 1, 0, 0);
+  auto const b = elm::ElmIDBits::createCollectionImpl(true, 2, 0, 0);
+  if (theContext()->getNode() == 0) {
+    loads[a].whole_phase_load = 1.;
+    loads[b].whole_phase_load = 1.;
+  }
+  auto const replay = [&] {
+    auto cb = theCB()->makeBcast<&balance::LBManager::statsHandler>(
+      theLBManager()->getProxy()
+    );
+    balance::replay::replayWorkloads(0, 1, 0, workloads, cb);
+    auto const* info = theLBManager()->getPhaseInfo();
+    EXPECT_TRUE(info->ran_lb);
+    return info->imb_load_post_lb;
+  };
+
+  EXPECT_EQ(replay(), 0.);
+  if (theContext()->getNode() == 0) {
+    elm::CommKey edge{elm::CommKey::SendRecvTag{}, a, b, false};
+    workloads->node_comm_[0][edge] = {4096., 1};
+  }
+  EXPECT_EQ(replay(), 1.);
 }
 
 #endif
